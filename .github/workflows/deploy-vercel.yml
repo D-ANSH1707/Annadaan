@@ -21,8 +21,12 @@ jobs:
       pull-requests: write
 
     steps:
+      # Repo uses Git SHA-256; checkout by branch/ref name (not commit OID).
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 1
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
