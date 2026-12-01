@@ -21,21 +21,23 @@ jobs:
       pull-requests: write
 
     steps:
-      # Repo uses Git SHA-256; checkout by branch/ref name (not commit OID).
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.head_ref || github.ref_name }}
-          fetch-depth: 1
+      # actions/checkout assumes SHA-1; this repo is SHA-256.
+      - name: Checkout (SHA-256)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git init --object-format=sha256
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth=1 origin "${BRANCH}"
+          git checkout --force FETCH_HEAD
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: |
-            apps/frontend/package-lock.json
-            apps/backend/package-lock.json
 
       - name: Install Vercel CLI
         run: npm install --global vercel@latest
