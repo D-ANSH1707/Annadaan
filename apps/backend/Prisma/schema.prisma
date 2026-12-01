@@ -1,0 +1,559 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============= ENUMS =============
+
+enum UserRole {
+  DONOR
+  NGO
+  VOLUNTEER
+  SUPER_ADMIN
+  ADMIN
+}
+
+enum VerificationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  SUSPENDED
+}
+
+enum DonationStatus {
+  CREATED
+  UNDER_REVIEW
+  ACCEPTED
+  VOLUNTEER_ASSIGNED
+  PICKED_UP
+  DELIVERED
+  COMPLETED
+  CANCELLED
+  EXPIRED
+}
+
+enum DonationType {
+  COOKED_FOOD
+  PACKED_FOOD
+  FRUITS
+  VEGETABLES
+  MILK_PRODUCTS
+  BAKERY
+  DRY_RATION
+  WATER_BOTTLES
+  RICE
+  WHEAT
+  DAL
+  SUGAR
+  SALT
+  OIL
+  FLOUR
+  CLOTHES
+  BLANKETS
+  BOOKS
+  MEDICINES
+  SCHOOL_SUPPLIES
+  TOYS
+  UTENSILS
+  OTHER
+}
+
+enum Unit {
+  KG
+  GRAM
+  LITER
+  NUMBER
+  BOX
+  PACKAGE
+  OTHER
+}
+
+enum NotificationType {
+  DONATION_CREATED
+  NGO_ACCEPTED
+  VOLUNTEER_ASSIGNED
+  PICKUP_COMPLETED
+  DELIVERY_COMPLETED
+  DONATION_EXPIRED
+  NGO_REGISTERED
+  DONATION_CANCELLED
+}
+
+enum NotificationChannel {
+  EMAIL
+  SMS
+  IN_APP
+  WHATSAPP
+}
+
+enum ReportType {
+  DAILY
+  WEEKLY
+  MONTHLY
+  QUARTERLY
+  YEARLY
+}
+
+enum ReportFormat {
+  CSV
+  EXCEL
+  PDF
+}
+
+// ============= USERS & AUTH =============
+
+model User {
+  id              String   @id @default(cuid())
+  email           String   @unique
+  phone           String   @unique
+  passwordHash    String?
+  firstName       String
+  lastName        String
+  role            UserRole
+  avatar          String?
+  isActive        Boolean  @default(true)
+  isEmailVerified Boolean  @default(false)
+  isPhoneVerified Boolean  @default(false)
+  
+  // Relations
+  donorProfile    Donor?
+  ngoProfile      NGO?
+  volunteerProfile Volunteer?
+  donations       Donation[]
+  notifications   Notification[]
+  auditLogs       AuditLog[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([role])
+  @@index([email])
+  @@index([phone])
+}
+
+model Donor {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  companyName     String?
+  organizationType String? // Individual, Restaurant, Caterer, Temple, School, etc.
+  gstNumber       String?
+  
+  // Address
+  address         String
+  stateId         String
+  state           State    @relation(fields: [stateId], references: [id])
+  districtId      String
+  district        District @relation(fields: [districtId], references: [id])
+  cityId          String
+  city            City     @relation(fields: [cityId], references: [id])
+  pinCode         String
+  latitude        Float?
+  longitude       Float?
+  
+  // Statistics
+  totalDonations  Int      @default(0)
+  totalFoodSaved  Float    @default(0) // in KG
+  
+  // Relations
+  donations       Donation[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([stateId])
+  @@index([districtId])
+  @@index([cityId])
+}
+
+// ============= NGO MANAGEMENT =============
+
+model NGO {
+  id                String   @id @default(cuid())
+  userId            String   @unique
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  ngoName           String
+  registrationNo    String   @unique
+  panNumber         String   @unique
+  gstNumber         String?
+  fcraNumber        String?
+  website           String?
+  
+  // Address
+  address           String
+  stateId           String
+  state             State    @relation(fields: [stateId], references: [id])
+  districtId        String
+  district          District @relation(fields: [districtId], references: [id])
+  cityId            String
+  city              City     @relation(fields: [cityId], references: [id])
+  pinCode           String
+  latitude          Float?
+  longitude         Float?
+  
+  // Contact
+  contactPerson     String
+  contactEmail      String
+  contactPhone      String
+  
+  // Verification
+  verificationStatus VerificationStatus @default(PENDING)
+  approvedBy        String?
+  approvalDate      DateTime?
+  
+  // Documents
+  documentIds       String[] // Array of attachment IDs
+  
+  // Statistics
+  rating            Float    @default(0)
+  totalDonationsAccepted Int @default(0)
+  totalFoodCollected Float  @default(0) // in KG
+  activeVolunteers  Int      @default(0)
+  isActive          Boolean  @default(true)
+  
+  // Relations
+  volunteers        Volunteer[]
+  acceptedDonations DonationClaim[]
+  impactMetrics     ImpactMetrics?
+  
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  
+  @@index([stateId])
+  @@index([districtId])
+  @@index([cityId])
+  @@index([verificationStatus])
+  @@index([latitude, longitude])
+}
+
+model Volunteer {
+  id              String   @id @default(cuid())
+  userId          String   @unique
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  ngoId           String
+  ngo             NGO      @relation(fields: [ngoId], references: [id], onDelete: Cascade)
+  
+  // Address
+  address         String
+  stateId         String
+  state           State    @relation(fields: [stateId], references: [id])
+  districtId      String
+  district        District @relation(fields: [districtId], references: [id])
+  cityId          String
+  city            City     @relation(fields: [cityId], references: [id])
+  pinCode         String
+  latitude        Float?
+  longitude       Float?
+  
+  // Statistics
+  pickupsCompleted Int     @default(0)
+  
+  // Relations
+  pickupTasks     PickupTracking[]
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([ngoId])
+  @@index([stateId])
+}
+
+// ============= LOCATION MASTER DATA =============
+
+model State {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  code        String   @unique // E.g., "MH", "KA"
+  
+  donors      Donor[]
+  ngos        NGO[]
+  volunteers  Volunteer[]
+  districts   District[]
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([name])
+}
+
+model District {
+  id          String   @id @default(cuid())
+  name        String
+  stateId     String
+  state       State    @relation(fields: [stateId], references: [id], onDelete: Cascade)
+  
+  donors      Donor[]
+  ngos        NGO[]
+  volunteers  Volunteer[]
+  cities      City[]
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@unique([name, stateId])
+  @@index([stateId])
+}
+
+model City {
+  id          String   @id @default(cuid())
+  name        String
+  districtId  String
+  district    District @relation(fields: [districtId], references: [id], onDelete: Cascade)
+  latitude    Float?
+  longitude   Float?
+  
+  donors      Donor[]
+  ngos        NGO[]
+  volunteers  Volunteer[]
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@unique([name, districtId])
+  @@index([districtId])
+}
+
+// ============= DONATION MANAGEMENT =============
+
+model Donation {
+  id                String   @id @default(cuid())
+  donationId        String   @unique // Public facing ID
+  donorId           String?
+  donor             Donor?   @relation(fields: [donorId], references: [id], onDelete: SetNull)
+  userId            String?
+  user              User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  
+  // Donor Details
+  donorName         String
+  donorPhone        String
+  donorEmail        String
+  
+  // Location
+  address           String
+  stateId           String
+  districtId        String
+  cityId            String
+  pinCode           String
+  latitude          Float?
+  longitude         Float?
+  
+  // Donation Details
+  donationType      DonationType
+  quantity          Float
+  unit              Unit
+  description       String?
+  imageUrls         String[] @default([])
+  
+  // Food Specifics
+  foodPrepTime      DateTime?
+  expiryTime        DateTime?
+  pickupAvailableUntil DateTime?
+  specialInstructions String?
+  
+  // Status & Tracking
+  status            DonationStatus @default(CREATED)
+  
+  // Relations
+  items             DonationItem[]
+  claim             DonationClaim?
+  pickupTracking    PickupTracking?
+  attachments       Attachment[]
+  notifications     Notification[]
+  auditLogs         AuditLog[]
+  
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+  expiresAt         DateTime?
+  
+  @@index([donorId])
+  @@index([userId])
+  @@index([status])
+  @@index([latitude, longitude])
+  @@index([expiryTime])
+  @@index([createdAt])
+}
+
+model DonationItem {
+  id            String   @id @default(cuid())
+  donationId    String
+  donation      Donation @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  
+  itemType      DonationType
+  quantity      Float
+  unit          Unit
+  description   String?
+  
+  createdAt     DateTime @default(now())
+  
+  @@index([donationId])
+}
+
+model DonationClaim {
+  id              String   @id @default(cuid())
+  donationId      String   @unique
+  donation        Donation @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  
+  ngoId           String
+  ngo             NGO      @relation(fields: [ngoId], references: [id], onDelete: Cascade)
+  
+  claimTime       DateTime @default(now())
+  acceptTime      DateTime?
+  
+  // Relations
+  pickupTracking  PickupTracking?
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([ngoId])
+}
+
+model PickupTracking {
+  id              String   @id @default(cuid())
+  donationId      String   @unique
+  donation        Donation @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  
+  claimId         String   @unique
+  claim           DonationClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  
+  volunteerId     String?
+  volunteer       Volunteer? @relation(fields: [volunteerId], references: [id], onDelete: SetNull)
+  
+  pickupStart     DateTime?
+  pickupEnd       DateTime?
+  deliveryStart   DateTime?
+  deliveryEnd     DateTime?
+  
+  pickupPhotoIds  String[] // Array of photo attachment IDs
+  deliveryPhotoIds String[] // Array of photo attachment IDs
+  
+  pickupNotes     String?
+  deliveryNotes   String?
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([volunteerId])
+}
+
+// ============= ATTACHMENTS =============
+
+model Attachment {
+  id              String   @id @default(cuid())
+  donationId      String?
+  donation        Donation? @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  
+  fileName        String
+  fileSize        Int
+  fileType        String
+  fileUrl         String
+  cloudinaryId    String?
+  
+  uploadedBy      String   // userId
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([donationId])
+}
+
+// ============= NOTIFICATIONS =============
+
+model Notification {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  donationId      String?
+  donation        Donation? @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  
+  type            NotificationType
+  channel         NotificationChannel
+  title           String
+  message         String
+  
+  isRead          Boolean  @default(false)
+  readAt          DateTime?
+  sentAt          DateTime @default(now())
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([userId])
+  @@index([isRead])
+  @@index([createdAt])
+}
+
+// ============= IMPACT METRICS =============
+
+model ImpactMetrics {
+  id              String   @id @default(cuid())
+  ngoId           String   @unique
+  ngo             NGO      @relation(fields: [ngoId], references: [id], onDelete: Cascade)
+  
+  totalFoodCollected Float  @default(0) // in KG
+  totalMealsServed  Int     @default(0)
+  totalBeneficiaries Int    @default(0)
+  co2Reduction      Float   @default(0) // in KG
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
+
+// ============= REPORTS =============
+
+model Report {
+  id              String   @id @default(cuid())
+  title           String
+  type            ReportType
+  format          ReportFormat
+  
+  generatedBy     String   // userId
+  
+  startDate       DateTime
+  endDate         DateTime
+  
+  fileUrl         String
+  fileSize        Int
+  
+  metadata        String? // JSON
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([createdAt])
+}
+
+// ============= AUDIT LOGS =============
+
+model AuditLog {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  
+  donationId      String?
+  donation        Donation? @relation(fields: [donationId], references: [id], onDelete: Cascade)
+  
+  action          String   // e.g., "DONATION_CREATED", "DONATION_ACCEPTED"
+  resourceType    String   // e.g., "DONATION", "NGO"
+  resourceId      String
+  changes         String?  // JSON
+  ipAddress       String?
+  userAgent       String?
+  
+  createdAt       DateTime @default(now())
+  
+  @@index([userId])
+  @@index([action])
+  @@index([createdAt])
+}
