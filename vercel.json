@@ -8,7 +8,10 @@
     },
     "frontend": {
       "root": "apps/frontend",
-      "framework": "nextjs"
+      "framework": "nextjs",
+      "env": {
+        "NEXT_PUBLIC_API_URL": "/api"
+      }
     }
   },
   "rewrites": [

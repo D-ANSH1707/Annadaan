@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
 
-const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:5000/api';
+const API = process.env.NEXT_PUBLIC_API_URL ?? (process.env.NODE_ENV === 'production' ? '/api' : 'http://localhost:5000/api');
 const categories = [
   { label: 'Fresh food', key: 'COOKED_FOOD', icon: Utensils, color: 'mint' },
   { label: 'Grains & staples', key: 'DRY_RATION', icon: Leaf, color: 'gold' },

@@ -53,11 +53,16 @@ jobs:
         run: |
           if [ "${{ github.ref }}" = "refs/heads/main" ]; then
             url=$(vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }})
+            # Unique dpl URL is always returned; also pin the stable production alias.
+            vercel alias set "$url" annadaan-alpha.vercel.app --token=${{ secrets.VERCEL_TOKEN }} --scope sagarsatavs-projects
           else
             url=$(vercel deploy --prebuilt --token=${{ secrets.VERCEL_TOKEN }})
           fi
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "### Deployed to $url" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "### Production: https://annadaan-alpha.vercel.app" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Comment preview URL on PR
         if: github.event_name == 'pull_request'
