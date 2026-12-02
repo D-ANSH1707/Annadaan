@@ -22,8 +22,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: 5000
-      DATABASE_URL: postgresql://annadaan:${POSTGRES_PASSWORD:-annadaan-local}@db:5432/annadaan?schema=public
-      JWT_SECRET: ${JWT_SECRET:-replace-this-local-secret-before-deploying-123456}
+      DATABASE_URL: postgresql://neondb_owner:npg_TAtN83IPDein@ep-jolly-union-begpmj5v-pooler.c-9.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require
+      JWT_SECRET: "189p+d+Qlk2M8K7T55mUb58aSxf66+G1dK2aby4QN3czlP0G"
       FRONTEND_URL: http://localhost:3000
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
