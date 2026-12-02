@@ -65,6 +65,7 @@ export default function Home() {
   const [cityId, setCityId] = useState('');
   const [search, setSearch] = useState('');
   const [query, setQuery] = useState('');
+  const [showAllNgos, setShowAllNgos] = useState(false);
   const [panel, setPanel] = useState<'login' | 'register' | 'donate' | 'profile' | null>(null);
   const [registerRole, setRegisterRole] = useState<'DONOR' | 'NGO' | 'VOLUNTEER'>('DONOR');
   const [loginRole, setLoginRole] = useState<'DONOR' | 'NGO' | 'VOLUNTEER' | 'ADMIN'>('DONOR');
@@ -332,10 +333,24 @@ export default function Home() {
 
       <section id="directory" className="section directory-section">
         <div className="directory-heading"><div><div className="eyebrow"><span className="eyebrow-line" /> Good people, close by</div><h2>Meet the <span className="serif-accent">doers.</span></h2><p>Local organizations working with care, every single day.</p></div><div className="directory-search"><Search size={17} /><input value={search} onChange={(event) => setSearch(event.target.value)} onKeyDown={(event) => event.key === 'Enter' && loadDirectory(search)} placeholder="Search by name or place" /><button onClick={() => { setQuery(search); void loadDirectory(search); }}>Search</button></div></div>
-        <div className="ngo-grid">{filteredNgos.slice(0, 3).map((ngo) => <article className="ngo-card" key={ngo.id}><div className="ngo-card-top"><div className="ngo-monogram">{ngo.ngoName.slice(0, 1)}</div><span className="verified"><ShieldCheck size={13} /> Verified</span></div><h3>{ngo.ngoName}</h3><div className="ngo-place"><MapPin size={14} /> {ngo.city.name}, {ngo.state.name}</div>        <div className="ngo-footer"><span>★ {ngo.rating.toFixed(1)} <span className="muted">· {ngo.totalDonationsAccepted} donations</span></span><span className="ngo-actions"><a href={`mailto:${ngo.contactEmail}`} aria-label={`Email ${ngo.ngoName}`}><ArrowUpRight size={17} /></a><a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${ngo.address}, ${ngo.city.name}, ${ngo.state.name} ${ngo.pinCode}`)}`} target="_blank" rel="noreferrer" aria-label={`Map ${ngo.ngoName}`}><MapPin size={15} /></a></span></div></article>)}
+        <div className="ngo-grid">{(showAllNgos ? filteredNgos : filteredNgos.slice(0, 3)).map((ngo) => <article className="ngo-card" key={ngo.id}><div className="ngo-card-top"><div className="ngo-monogram">{ngo.ngoName.slice(0, 1)}</div><span className="verified"><ShieldCheck size={13} /> Verified</span></div><h3>{ngo.ngoName}</h3><div className="ngo-place"><MapPin size={14} /> {ngo.city.name}, {ngo.state.name}</div>        <div className="ngo-footer"><span>★ {ngo.rating.toFixed(1)} <span className="muted">· {ngo.totalDonationsAccepted} donations</span></span><span className="ngo-actions"><a href={`mailto:${ngo.contactEmail}`} aria-label={`Email ${ngo.ngoName}`}><ArrowUpRight size={17} /></a><a href={`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${ngo.address}, ${ngo.city.name}, ${ngo.state.name} ${ngo.pinCode}`)}`} target="_blank" rel="noreferrer" aria-label={`Map ${ngo.ngoName}`}><MapPin size={15} /></a></span></div></article>)}
           {filteredNgos.length === 0 && <div className="empty-directory"><div className="empty-icon"><Users size={22} /></div><h3>Your community is growing.</h3><p>We’re welcoming trusted organizations. Check back soon or help us spread the word.</p></div>}
         </div>
-        <button className="directory-more" onClick={() => { setQuery(search); void loadDirectory(search); }}>Explore all NGO partners <ArrowRight size={15} /></button>
+        {filteredNgos.length > 3 && (
+          <button
+            className="directory-more"
+            onClick={() => {
+              const next = !showAllNgos;
+              setShowAllNgos(next);
+              if (next) {
+                setQuery(search);
+                void loadDirectory(search);
+              }
+            }}
+          >
+            {showAllNgos ? 'Show fewer NGO partners' : 'Explore all NGO partners'} <ArrowRight size={15} />
+          </button>
+        )}
       </section>
 
       {user && <section id="dashboard" className="section dashboard-section">
