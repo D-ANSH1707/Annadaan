@@ -62,6 +62,28 @@ async function main() {
       create: { name: place.city, districtId: district.id },
     });
   }
+  // Demo administrator (login: admin@annadaan.com / Admin as administrator)
+  const demoAdminHash = await bcrypt.hash('Admin', 12);
+  await prisma.user.upsert({
+    where: { email: 'admin@annadaan.com' },
+    update: {
+      passwordHash: demoAdminHash,
+      role: 'ADMIN',
+      isActive: true,
+      phone: '+919999000001',
+      firstName: 'Annadaan',
+      lastName: 'Administrator',
+    },
+    create: {
+      email: 'admin@annadaan.com',
+      phone: '+919999000001',
+      passwordHash: demoAdminHash,
+      firstName: 'Annadaan',
+      lastName: 'Administrator',
+      role: 'ADMIN',
+    },
+  });
+
   const adminEmail = process.env.BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
   const adminPassword = process.env.BOOTSTRAP_ADMIN_PASSWORD;
   const adminPhone = process.env.BOOTSTRAP_ADMIN_PHONE;
@@ -84,6 +106,7 @@ async function main() {
     });
   }
   console.log(`Seeded ${places.length} Indian states and union territories with a major city each.`);
+  console.log('Demo admin ready: admin@annadaan.com (sign in as administrator).');
 }
 
 main()

@@ -41,6 +41,7 @@ const openApi = {
     '/locations/states': { get: { summary: 'List states and union territories', responses: { '200': { description: 'State list' } } } },
     '/locations/states/{stateId}/districts': { get: { summary: 'List districts', responses: { '200': { description: 'District list' } } } },
     '/locations/districts/{districtId}/cities': { get: { summary: 'List cities', responses: { '200': { description: 'City list' } } } },
+    '/admin/inventory': { get: { summary: 'Admin donation inventory', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Inventory' } } } },
     '/donations': {
       get: { summary: 'List visible donations', security: [{ bearerAuth: [] }], responses: { '200': { description: 'Donations' } } },
       post: { summary: 'Create a donation', security: [{ bearerAuth: [] }], responses: { '201': { description: 'Created donation' } } },
@@ -59,7 +60,18 @@ const openApi = {
 const asyncRoute = (handler: (req: Request, res: Response) => Promise<unknown>) =>
   (req: Request, res: Response, next: NextFunction) => Promise.resolve(handler(req, res)).catch(next);
 
-const registrationSchema = z.object({
+const emptyToUndefined = (value: unknown) =>
+  typeof value === 'string' && value.trim() === '' ? undefined : value;
+
+const registrationSchema = z.preprocess((raw) => {
+  if (!raw || typeof raw !== 'object') return raw;
+  const input = { ...(raw as Record<string, unknown>) };
+  for (const key of Object.keys(input)) input[key] = emptyToUndefined(input[key]);
+  if (typeof input.panNumber === 'string') input.panNumber = input.panNumber.trim().toUpperCase();
+  if (typeof input.email === 'string') input.email = input.email.trim().toLowerCase();
+  if (typeof input.contactEmail === 'string') input.contactEmail = input.contactEmail.trim().toLowerCase();
+  return input;
+}, z.object({
   firstName: z.string().trim().min(1).max(80),
   lastName: z.string().trim().min(1).max(80),
   email: z.string().trim().email().max(254).transform((value) => value.toLowerCase()),
@@ -91,7 +103,7 @@ const registrationSchema = z.object({
   if (input.role === 'VOLUNTEER' && !input.ngoId) {
     context.addIssue({ code: z.ZodIssueCode.custom, path: ['ngoId'], message: 'Select the NGO you volunteer with.' });
   }
-});
+}));
 
 app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
 app.use('/api/docs', swaggerUi.serve, swaggerUi.setup(openApi));
@@ -293,6 +305,62 @@ app.get('/api/admin/ngos/pending', authenticate, allowRoles('ADMIN', 'SUPER_ADMI
     orderBy: { createdAt: 'asc' },
   });
   res.json({ ngos });
+}));
+
+app.get('/api/admin/inventory', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN'), asyncRoute(async (_req, res) => {
+  const records = await prisma.donation.findMany({
+    include: {
+      items: true,
+      claim: { include: { ngo: { select: { ngoName: true, contactPhone: true } } } },
+      pickupTracking: {
+        include: {
+          volunteer: { include: { user: { select: { firstName: true, lastName: true, phone: true } } } },
+        },
+      },
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 300,
+  });
+  const stateIds = [...new Set(records.map((item) => item.stateId))];
+  const districtIds = [...new Set(records.map((item) => item.districtId))];
+  const cityIds = [...new Set(records.map((item) => item.cityId))];
+  const [states, districts, cities] = await Promise.all([
+    prisma.state.findMany({ where: { id: { in: stateIds } }, select: { id: true, name: true } }),
+    prisma.district.findMany({ where: { id: { in: districtIds } }, select: { id: true, name: true } }),
+    prisma.city.findMany({ where: { id: { in: cityIds } }, select: { id: true, name: true } }),
+  ]);
+  const stateMap = Object.fromEntries(states.map((item) => [item.id, item.name]));
+  const districtMap = Object.fromEntries(districts.map((item) => [item.id, item.name]));
+  const cityMap = Object.fromEntries(cities.map((item) => [item.id, item.name]));
+  const inventory = records.map((item) => ({
+    id: item.id,
+    donationId: item.donationId,
+    donorName: item.donorName,
+    donorEmail: item.donorEmail,
+    donorPhone: item.donorPhone,
+    address: item.address,
+    pinCode: item.pinCode,
+    state: stateMap[item.stateId] ?? '—',
+    district: districtMap[item.districtId] ?? '—',
+    city: cityMap[item.cityId] ?? '—',
+    donationType: item.donationType,
+    quantity: item.quantity,
+    unit: item.unit,
+    description: item.description,
+    status: item.status,
+    ngoName: item.claim?.ngo.ngoName ?? null,
+    volunteerName: item.pickupTracking?.volunteer
+      ? `${item.pickupTracking.volunteer.user.firstName} ${item.pickupTracking.volunteer.user.lastName}`.trim()
+      : null,
+    createdAt: item.createdAt,
+  }));
+  const summary = {
+    total: inventory.length,
+    created: inventory.filter((item) => item.status === 'CREATED').length,
+    inProgress: inventory.filter((item) => !['CREATED', 'COMPLETED', 'CANCELLED', 'EXPIRED'].includes(item.status)).length,
+    completed: inventory.filter((item) => item.status === 'COMPLETED').length,
+  };
+  res.json({ inventory, summary });
 }));
 
 app.patch('/api/admin/ngos/:id/verification', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN'), asyncRoute(async (req, res) => {
@@ -653,7 +721,12 @@ app.get('/api/analytics', asyncRoute(async (_req, res) => {
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (error instanceof z.ZodError) {
-    res.status(400).json({ error: 'Invalid request data.', details: error.flatten() });
+    const first = error.issues[0];
+    const field = first?.path?.join('.') || 'form';
+    res.status(400).json({
+      error: first ? `${field}: ${first.message}` : 'Invalid request data.',
+      details: error.flatten(),
+    });
     return;
   }
   const candidate = error as { code?: string; status?: number; message?: string };
@@ -667,6 +740,34 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   }
   console.error('Unhandled API error:', error);
   res.status(500).json({ error: 'Internal server error.' });
+});
+
+/** Demo admin for local + production (admin@annadaan.com / Admin, role ADMIN). */
+async function ensureDemoAdmin() {
+  const passwordHash = await bcrypt.hash('Admin', 12);
+  await prisma.user.upsert({
+    where: { email: 'admin@annadaan.com' },
+    update: {
+      passwordHash,
+      role: 'ADMIN',
+      isActive: true,
+      phone: '+919999000001',
+      firstName: 'Annadaan',
+      lastName: 'Administrator',
+    },
+    create: {
+      email: 'admin@annadaan.com',
+      phone: '+919999000001',
+      passwordHash,
+      firstName: 'Annadaan',
+      lastName: 'Administrator',
+      role: 'ADMIN',
+    },
+  });
+}
+
+void ensureDemoAdmin().catch((error: unknown) => {
+  console.error('Demo admin bootstrap failed:', error);
 });
 
 export default app;

@@ -1,13 +1,14 @@
 'use client';
 
 import {
-  ArrowDownRight, ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, CircleHelp,
+  ArrowDownRight, ArrowRight, ArrowUpRight, BookOpen, Check, ChevronDown, CircleAlert, CircleHelp,
   Clock3, Heart, Leaf, LogIn, MapPin, Menu, PackageCheck, Plus, Search, ShieldCheck,
   Shirt, Sparkles, Sun, Users, Utensils, X,
 } from 'lucide-react';
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-
-const API = process.env.NEXT_PUBLIC_API_URL ?? (process.env.NODE_ENV === 'production' ? '/api' : 'http://localhost:5000/api');
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
+import { FormEvent, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import { apiRequest, readToken } from '../lib/api';
 const categories = [
   { label: 'Fresh food', key: 'COOKED_FOOD', icon: Utensils, color: 'mint' },
   { label: 'Grains & staples', key: 'DRY_RATION', icon: Leaf, color: 'gold' },
@@ -28,41 +29,34 @@ type Location = { id: string; name: string };
 type Donation = { id: string; donationId: string; donationType: string; quantity: number; unit: string; status: string; createdAt: string; description?: string; claim?: { ngo?: { ngoName: string } } };
 type Ngo = { id: string; ngoName: string; website?: string | null; contactEmail: string; contactPhone: string; address: string; pinCode: string; rating: number; totalDonationsAccepted: number; city: { name: string }; district: { name: string }; state: { name: string } };
 type Volunteer = { id: string; pickupsCompleted: number; user: { firstName: string; lastName: string; phone: string } };
-type PendingNgo = { id: string; ngoName: string; registrationNo: string; panNumber: string; contactEmail: string; contactPhone: string; address: string; city: { name: string }; district: { name: string }; state: { name: string } };
 type Impact = { totalDonations: number; completed: number; foodSavedKg: number; mealsServed: number; volunteers: number; ngos: number };
 
-function readToken() {
-  if (typeof window === 'undefined') return '';
-  return localStorage.getItem('annadaan-token') ?? '';
-}
-
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = readToken();
-  const response = await fetch(`${API}${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...init?.headers,
-    },
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error ?? 'Something went wrong. Please try again.');
-  return body as T;
+  return apiRequest<T>(path, init);
 }
 
-function Field({ label, children }: { label: string; children: React.ReactNode }) {
+function Field({ label, children }: { label: string; children: ReactNode }) {
   return <label className="field"><span>{label}</span>{children}</label>;
 }
 
+function FormErrorToast({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  return (
+    <div className="form-toast form-toast-error" role="alert">
+      <CircleAlert size={15} />
+      <span>{message}</span>
+      <button type="button" aria-label="Dismiss" onClick={onDismiss}><X size={14} /></button>
+    </div>
+  );
+}
+
 export default function Home() {
+  const router = useRouter();
   const [user, setUser] = useState<User | null>(null);
   const [impact, setImpact] = useState<Impact | null>(null);
   const [ngos, setNgos] = useState<Ngo[]>([]);
   const [donations, setDonations] = useState<Donation[]>([]);
   const [volunteers, setVolunteers] = useState<Volunteer[]>([]);
   const [volunteerChoices, setVolunteerChoices] = useState<Record<string, string>>({});
-  const [pendingNgos, setPendingNgos] = useState<PendingNgo[]>([]);
   const [states, setStates] = useState<Location[]>([]);
   const [districts, setDistricts] = useState<Location[]>([]);
   const [cities, setCities] = useState<Location[]>([]);
@@ -102,13 +96,6 @@ export default function Home() {
       setVolunteers(data.volunteers);
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to load volunteers.'); }
   }, []);
-  const loadPendingNgos = useCallback(async () => {
-    try {
-      const data = await request<{ ngos: PendingNgo[] }>('/admin/ngos/pending');
-      setPendingNgos(data.ngos);
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to load NGO applications.'); }
-  }, []);
-
   useEffect(() => {
     try { setDark(localStorage.getItem('annadaan-theme') === 'dark'); } catch { setDark(false); }
     void loadImpact();
@@ -118,6 +105,10 @@ export default function Home() {
       .catch((reason) => setError(reason instanceof Error ? reason.message : 'Unable to load locations.'));
     if (readToken()) {
       void request<{ user: User }>('/auth/me').then(({ user: current }) => {
+        if (current.role === 'ADMIN' || current.role === 'SUPER_ADMIN') {
+          router.replace('/admin');
+          return;
+        }
         setUser(current);
         if (current.donorProfile) {
           setStateId(current.donorProfile.stateId);
@@ -126,13 +117,12 @@ export default function Home() {
         }
         void loadDonations();
         if (current.role === 'NGO') void loadVolunteers();
-        if (current.role === 'ADMIN' || current.role === 'SUPER_ADMIN') void loadPendingNgos();
       }).catch((reason) => {
         localStorage.removeItem('annadaan-token');
         setError(reason instanceof Error ? reason.message : 'Your session has expired. Please sign in again.');
       });
     }
-  }, [loadDirectory, loadDonations, loadImpact, loadPendingNgos, loadVolunteers]);
+  }, [loadDirectory, loadDonations, loadImpact, loadVolunteers, router]);
 
   useEffect(() => {
     if (!stateId) { setDistricts([]); setCities([]); return; }
@@ -147,23 +137,36 @@ export default function Home() {
 
   const filteredNgos = useMemo(() => ngos.filter((ngo) =>
     `${ngo.ngoName} ${ngo.city.name} ${ngo.district.name} ${ngo.state.name}`.toLowerCase().includes(query.toLowerCase())), [ngos, query]);
-
   async function submitAuth(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError(''); setLoading(true);
     const form = new FormData(event.currentTarget);
-    const payload = Object.fromEntries(form.entries());
+    const payload: Record<string, string> = Object.fromEntries(
+      [...form.entries()].map(([key, value]) => [key, String(value)]),
+    );
+    if (panel === 'register' && (registerRole === 'NGO' || registerRole === 'VOLUNTEER')) {
+      payload.stateId = stateId;
+      payload.districtId = districtId;
+      payload.cityId = cityId;
+      payload.role = registerRole;
+    }
+    if (panel === 'register' && registerRole === 'NGO' && payload.panNumber) {
+      payload.panNumber = payload.panNumber.trim().toUpperCase();
+    }
     try {
       const path = panel === 'register' ? '/auth/register' : '/auth/login';
       const result = await request<{ token?: string; user: User }>(path, { method: 'POST', body: JSON.stringify(payload) });
       if (result.token) localStorage.setItem('annadaan-token', result.token);
       setUser(result.user);
       setNotice(panel === 'register' && result.user.role === 'NGO'
-        ? 'NGO application submitted. You can sign in while the team verifies your details.'
+        ? 'NGO application submitted. An admin can verify it from the inventory page.'
         : `Welcome${result.user.firstName ? `, ${result.user.firstName}` : ''}!`);
       setPanel(null);
+      if (result.user.role === 'ADMIN' || result.user.role === 'SUPER_ADMIN') {
+        router.push('/admin');
+        return;
+      }
       if (result.user.role === 'NGO') void loadVolunteers();
-      if (result.user.role === 'ADMIN' || result.user.role === 'SUPER_ADMIN') void loadPendingNgos();
       if (result.user.role === 'DONOR') {
         const current = await request<{ user: User }>('/auth/me');
         setUser(current.user);
@@ -258,16 +261,6 @@ export default function Home() {
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not update tracking.'); }
   }
 
-  async function reviewNgo(id: string, status: 'APPROVED' | 'REJECTED') {
-    setError('');
-    try {
-      await request(`/admin/ngos/${id}/verification`, { method: 'PATCH', body: JSON.stringify({ status }) });
-      setNotice(status === 'APPROVED' ? 'NGO verified and added to the directory.' : 'NGO application declined.');
-      await loadPendingNgos();
-      await loadDirectory();
-    } catch (reason) { setError(reason instanceof Error ? reason.message : 'Could not review this application.'); }
-  }
-
   function setTheme(next: boolean) {
     setDark(next);
     localStorage.setItem('annadaan-theme', next ? 'dark' : 'light');
@@ -348,7 +341,6 @@ export default function Home() {
       {user && <section id="dashboard" className="section dashboard-section">
         <div className="dashboard-head"><div><div className="eyebrow"><span className="eyebrow-line" /> Your giving space</div><h2>Hello, <span className="serif-accent">{user.firstName}.</span></h2><p>Every contribution you make has a story. Keep following it.</p></div>{user.role === 'DONOR' && <button className="btn btn-primary" onClick={startDonation}><Plus size={16} /> New donation</button>}</div>
         <div className="dash-summary"><div className="dash-role"><span className="role-icon"><Heart size={18} /></span><span><small>Signed in as</small><strong>{user.role.replace('_', ' ')}</strong></span></div><div className="dash-stat"><strong>{donations.length}</strong><span>your donations</span></div><div className="dash-stat"><strong>{donations.filter((item) => item.status === 'COMPLETED').length}</strong><span>completed</span></div><div className="dash-stat"><strong>{impact?.foodSavedKg ?? 0} kg</strong><span>food rescued</span></div></div>
-        {(user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') && <div className="review-queue"><div className="donation-list-head"><h3>NGO verification queue</h3><span>{pendingNgos.length} awaiting review</span></div>{pendingNgos.length ? pendingNgos.map((ngo) => <div className="review-row" key={ngo.id}><span><strong>{ngo.ngoName}</strong><small>{ngo.registrationNo} · {ngo.city.name}, {ngo.state.name}</small></span><a href={`mailto:${ngo.contactEmail}`}>{ngo.contactEmail}</a><span className="review-actions"><button onClick={() => void reviewNgo(ngo.id, 'REJECTED')}>Decline</button><button onClick={() => void reviewNgo(ngo.id, 'APPROVED')}>Verify NGO</button></span></div>) : <div className="review-empty">No NGO applications need review.</div>}</div>}
         <div className="donation-list-head"><h3>Recent activity</h3><span>{donations.length} total</span></div>
         <div className="donation-list">{donations.length ? donations.slice(0, 5).map((item) => <div className="donation-row" key={item.id}><span className="donation-symbol"><PackageCheck size={17} /></span><span className="donation-item-name"><strong>{item.donationType.replaceAll('_', ' ').toLowerCase()}</strong><small>{new Date(item.createdAt).toLocaleDateString('en-IN')} · {item.donationId}</small></span><span className="donation-quantity">{item.quantity} {item.unit.toLowerCase()}</span><span className={`status-pill status-${item.status.toLowerCase()}`}>{item.status.replaceAll('_', ' ')}</span>
           {user.role === 'NGO' && item.status === 'CREATED' && <button className="row-action" onClick={() => void acceptDonation(item.id)}>Accept</button>}
@@ -361,14 +353,32 @@ export default function Home() {
 
       <section className="closing-cta"><div className="cta-flower">✳</div><div><div className="eyebrow"><span className="eyebrow-line" /> The good you can do</div><h2>It doesn’t have to be<br /><span className="serif-accent">a big thing.</span></h2><p>Just the right thing, in the right hands.</p></div><button className="btn btn-light btn-large" onClick={startDonation}>Start with what you have <ArrowRight size={17} /></button></section>
 
-      <footer className="footer"><a className="brand" href="#"><span className="brand-mark"><Heart size={18} fill="currentColor" /></span><span>annadaan<span className="brand-india">india</span></span></a><span>Made with care, for all of us.</span><div><a href="#how">How it works</a><a href="#directory">Find an NGO</a><a href="mailto:hello@annadaan.in">Get in touch</a></div><small>© 2025 Annadaan India</small></footer>
+      <footer className="footer"><a className="brand" href="#"><span className="brand-mark"><Heart size={18} fill="currentColor" /></span><span>annadaan<span className="brand-india">india</span></span></a><span>Made with care, for all of us.</span><div><a href="#how">How it works</a><a href="#directory">Find an NGO</a><Link href="/admin">Admin</Link><a href="mailto:hello@annadaan.in">Get in touch</a></div><small>© 2025 Annadaan India</small></footer>
 
       {(panel === 'login' || panel === 'register' || panel === 'profile' || panel === 'donate') && <div className="modal-backdrop" onMouseDown={(event) => event.target === event.currentTarget && panel !== 'profile' && setPanel(null)}>
         <section className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
           <button className="modal-close" onClick={() => panel !== 'profile' && setPanel(null)} aria-label="Close"><X size={19} /></button>
           {panel === 'login' || panel === 'register' ? <><div className="modal-icon"><Heart size={20} /></div><div className="eyebrow"><span className="eyebrow-line" /> Join the circle</div><h2 id="modal-title">{panel === 'login' ? 'Welcome back.' : 'Make room for good.'}</h2><p className="modal-description">{panel === 'login' ? 'Sign in to pick up where your kindness left off.' : 'Create your free donor account and start sharing.'}</p>
             <form className="form-stack" onSubmit={submitAuth}>
-              {panel === 'login' && <Field label="I’m signing in as"><select name="role" value={loginRole} onChange={(event) => { const value = event.target.value; if (value === 'DONOR' || value === 'NGO' || value === 'VOLUNTEER' || value === 'ADMIN') setLoginRole(value); }}><option value="DONOR">A donor</option><option value="NGO">An NGO</option><option value="VOLUNTEER">A volunteer</option><option value="ADMIN">An administrator</option></select></Field>}
+              {panel === 'login' && (
+                <Field label="I’m signing in as">
+                  <select
+                    name="role"
+                    value={loginRole}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      if (value === 'DONOR' || value === 'NGO' || value === 'VOLUNTEER' || value === 'ADMIN') {
+                        setLoginRole(value);
+                      }
+                    }}
+                  >
+                    <option value="DONOR">A donor</option>
+                    <option value="NGO">An NGO</option>
+                    <option value="VOLUNTEER">A volunteer</option>
+                    <option value="ADMIN">An administrator</option>
+                  </select>
+                </Field>
+              )}
               {panel === 'register' && <div className="form-row"><Field label="First name"><input required name="firstName" placeholder="Aarav" autoComplete="given-name" /></Field><Field label="Last name"><input required name="lastName" placeholder="Sharma" autoComplete="family-name" /></Field></div>}
               {panel === 'register' && <Field label="I’m joining as"><select name="role" value={registerRole} onChange={(event) => { const value = event.target.value; if (value === 'DONOR' || value === 'NGO' || value === 'VOLUNTEER') setRegisterRole(value); }}><option value="DONOR">A donor</option><option value="NGO">An NGO</option><option value="VOLUNTEER">A volunteer</option></select></Field>}
               {panel === 'register' && registerRole === 'NGO' && <><Field label="Organization name"><input required name="ngoName" placeholder="Community Kitchen Foundation" /></Field><div className="form-row"><Field label="Registration number"><input required name="registrationNo" placeholder="NGO registration ID" /></Field><Field label="PAN"><input required name="panNumber" placeholder="ABCDE1234F" /></Field></div><Field label="Contact person"><input required name="contactPerson" placeholder="Full name" /></Field><div className="form-row"><Field label="Contact email"><input required type="email" name="contactEmail" placeholder="team@example.org" /></Field><Field label="Contact phone"><input required name="contactPhone" placeholder="+91 98765 43210" /></Field></div></>}
@@ -377,7 +387,7 @@ export default function Home() {
               {panel === 'register' && <Field label="Phone number"><input required name="phone" placeholder="+91 98765 43210" autoComplete="tel" /></Field>}
               <Field label="Password"><input required type="password" name="password" minLength={panel === 'register' ? 10 : 1} placeholder={panel === 'register' ? 'At least 10 characters' : 'Your password'} autoComplete={panel === 'register' ? 'new-password' : 'current-password'} /></Field>
               {panel === 'register' && registerRole !== 'DONOR' && <><Field label="Organization / volunteer address"><input required name="address" placeholder="House, street, landmark" /></Field><div className="form-row"><Field label="State / UT"><select required name="stateId" value={stateId} onChange={(event) => { setStateId(event.target.value); setDistrictId(''); setCityId(''); }}><option value="">Select state</option>{states.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field><Field label="PIN code"><input required name="pinCode" inputMode="numeric" pattern="[0-9]{6}" placeholder="400001" /></Field></div><div className="form-row"><Field label="District"><select required name="districtId" value={districtId} disabled={!stateId} onChange={(event) => { setDistrictId(event.target.value); setCityId(''); }}><option value="">Select district</option>{districts.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field><Field label="City"><select required name="cityId" value={cityId} disabled={!districtId} onChange={(event) => setCityId(event.target.value)}><option value="">Select city</option>{cities.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field></div></>}
-              {error && <p className="form-error">{error}</p>}
+              {error && <FormErrorToast message={error} onDismiss={() => setError('')} />}
               <button className="btn btn-primary modal-submit" disabled={loading}>{loading ? 'Please wait…' : panel === 'login' ? 'Sign in' : registerRole === 'NGO' ? 'Submit NGO application' : registerRole === 'VOLUNTEER' ? 'Join as a volunteer' : 'Create donor account'} <ArrowRight size={16} /></button>
             </form><p className="switch-auth">{panel === 'login' ? 'New to Annadaan?' : 'Already part of the circle?'} <button onClick={() => { setError(''); setPanel(panel === 'login' ? 'register' : 'login'); }}>{panel === 'login' ? 'Create an account' : 'Sign in'}</button></p>
           </> : panel === 'profile' ? <><div className="modal-icon"><MapPin size={20} /></div><div className="eyebrow"><span className="eyebrow-line" /> One last thing</div><h2 id="modal-title">Where can we<br /><span className="serif-accent">pick up the good?</span></h2><p className="modal-description">Your address helps nearby NGOs find and collect your donations.</p>
@@ -386,7 +396,8 @@ export default function Home() {
               <div className="form-row"><Field label="State / UT"><select required value={stateId} name="stateId" onChange={(event) => { setStateId(event.target.value); setDistrictId(''); setCityId(''); }}><option value="">Select state</option>{states.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field><Field label="PIN code"><input required name="pinCode" inputMode="numeric" pattern="[0-9]{6}" placeholder="400001" /></Field></div>
               <div className="form-row"><Field label="District"><select required value={districtId} name="districtId" disabled={!stateId} onChange={(event) => { setDistrictId(event.target.value); setCityId(''); }}><option value="">Select district</option>{districts.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field><Field label="City"><select required value={cityId} name="cityId" disabled={!districtId} onChange={(event) => setCityId(event.target.value)}><option value="">Select city</option>{cities.map((item) => <option value={item.id} key={item.id}>{item.name}</option>)}</select></Field></div>
               <Field label="Map coordinates (optional)"><div className="form-row"><input name="latitude" type="number" step="any" min="-90" max="90" placeholder="Latitude" /><input name="longitude" type="number" step="any" min="-180" max="180" placeholder="Longitude" /></div></Field>
-              {error && <p className="form-error">{error}</p>}<button className="btn btn-primary modal-submit" disabled={loading}>{loading ? 'Saving…' : 'Save pickup details'} <ArrowRight size={16} /></button>
+              {error && <FormErrorToast message={error} onDismiss={() => setError('')} />}
+              <button className="btn btn-primary modal-submit" disabled={loading}>{loading ? 'Saving…' : 'Save pickup details'} <ArrowRight size={16} /></button>
             </form>
           </> : <><div className="modal-icon"><PackageCheck size={20} /></div><div className="eyebrow"><span className="eyebrow-line" /> Pass it forward</div><h2 id="modal-title">List a <span className="serif-accent">donation.</span></h2><p className="modal-description">No account needed. Share your contact details and we’ll connect your donation with verified organizations nearby.</p>
             <form className="form-stack" onSubmit={createDonation}>
@@ -400,12 +411,14 @@ export default function Home() {
               <Field label="A little more about it"><textarea name="description" rows={3} placeholder="Condition, serving size, or anything else we should know." /></Field>
               <Field label="Image links (optional, comma separated)"><input name="imageUrls" placeholder="https://…" /></Field>
               <div className="form-row"><Field label="Prepared / collected at"><input name="foodPrepTime" type="datetime-local" /></Field><Field label="Use by / expiry"><input name="expiryTime" type="datetime-local" /></Field></div>
-              {error && <p className="form-error">{error}</p>}<button className="btn btn-primary modal-submit" disabled={loading}>{loading ? 'Sharing…' : 'Share this donation'} <ArrowRight size={16} /></button>
+              {error && <FormErrorToast message={error} onDismiss={() => setError('')} />}
+              <button className="btn btn-primary modal-submit" disabled={loading}>{loading ? 'Sharing…' : 'Share this donation'} <ArrowRight size={16} /></button>
             </form>
           </>}
         </section>
       </div>}
-      {(notice || error && !panel) && <div className="toast"><Check size={16} />{notice || error}<button onClick={() => { setNotice(''); setError(''); }} aria-label="Dismiss"><X size={15} /></button></div>}
+      {notice && !error && <div className="toast"><Check size={16} />{notice}<button onClick={() => setNotice('')} aria-label="Dismiss"><X size={15} /></button></div>}
+      {error && !panel && <div className="toast toast-error"><CircleAlert size={16} />{error}<button onClick={() => setError('')} aria-label="Dismiss"><X size={15} /></button></div>}
       <button className="help-button" title="Need help? Email hello@annadaan.in" onClick={() => { window.location.href = 'mailto:hello@annadaan.in'; }}><CircleHelp size={19} /></button>
       <span className="sr-only"><LogIn />{loading ? 'Loading' : ''}</span>
     </main>
