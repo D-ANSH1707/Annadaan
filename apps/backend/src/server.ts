@@ -669,4 +669,8 @@ app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: 'Internal server error.' });
 });
 
-app.listen(port, () => console.log(`Annadaan API listening on port ${port}`));
+export default app;
+
+if (!process.env.VERCEL) {
+  app.listen(port, () => console.log(`Annadaan API listening on port ${port}`));
+}
