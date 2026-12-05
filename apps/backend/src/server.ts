@@ -348,7 +348,9 @@ app.get('/api/admin/inventory', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN')
     unit: item.unit,
     description: item.description,
     status: item.status,
+    ngoId: item.claim?.ngoId ?? null,
     ngoName: item.claim?.ngo.ngoName ?? null,
+    awaitingNgoAccept: item.status === 'UNDER_REVIEW' && Boolean(item.claim) && !item.claim?.acceptTime,
     volunteerName: item.pickupTracking?.volunteer
       ? `${item.pickupTracking.volunteer.user.firstName} ${item.pickupTracking.volunteer.user.lastName}`.trim()
       : null,
@@ -357,8 +359,10 @@ app.get('/api/admin/inventory', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN')
   const summary = {
     total: inventory.length,
     created: inventory.filter((item) => item.status === 'CREATED').length,
-    inProgress: inventory.filter((item) => !['CREATED', 'COMPLETED', 'CANCELLED', 'EXPIRED'].includes(item.status)).length,
+    awaitingAccept: inventory.filter((item) => item.status === 'UNDER_REVIEW').length,
+    inProgress: inventory.filter((item) => !['CREATED', 'UNDER_REVIEW', 'COMPLETED', 'CANCELLED', 'EXPIRED'].includes(item.status)).length,
     completed: inventory.filter((item) => item.status === 'COMPLETED').length,
+    accepted: inventory.filter((item) => item.status === 'ACCEPTED').length,
   };
   res.json({ inventory, summary });
 }));
@@ -375,6 +379,234 @@ app.patch('/api/admin/ngos/:id/verification', authenticate, allowRoles('ADMIN', 
     select: { id: true, ngoName: true, verificationStatus: true, approvalDate: true },
   });
   res.json({ ngo });
+}));
+
+app.get('/api/admin/ngos', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN'), asyncRoute(async (_req, res) => {
+  const ngos = await prisma.nGO.findMany({
+    where: { isActive: true, verificationStatus: 'APPROVED' },
+    select: {
+      id: true,
+      ngoName: true,
+      contactPhone: true,
+      city: { select: { name: true } },
+      state: { select: { name: true } },
+    },
+    orderBy: { ngoName: 'asc' },
+  });
+  res.json({ ngos });
+}));
+
+app.post('/api/admin/donations/:id/assign', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN'), asyncRoute(async (req, res) => {
+  const { ngoId, requestId } = z.object({
+    ngoId: z.string().min(1),
+    requestId: z.string().min(1).optional(),
+  }).parse(req.body);
+  const ngo = await prisma.nGO.findUnique({
+    where: { id: ngoId },
+    select: { id: true, userId: true, ngoName: true, isActive: true, verificationStatus: true },
+  });
+  if (!ngo || !ngo.isActive || ngo.verificationStatus !== 'APPROVED') {
+    res.status(400).json({ error: 'Choose an active, verified NGO.' });
+    return;
+  }
+
+  const result = await prisma.$transaction(async (tx) => {
+    const donation = await tx.donation.findUnique({ where: { id: req.params.id }, include: { claim: true } });
+    if (!donation) throw Object.assign(new Error('Donation not found.'), { status: 404 });
+    if (!['CREATED', 'UNDER_REVIEW'].includes(donation.status)) {
+      throw Object.assign(new Error('Only unassigned or pending-accept donations can be assigned.'), { status: 409 });
+    }
+    if (donation.expiryTime && donation.expiryTime <= new Date()) {
+      await tx.donation.update({ where: { id: donation.id }, data: { status: 'EXPIRED' } });
+      throw Object.assign(new Error('Donation has expired.'), { status: 409 });
+    }
+    if (donation.claim) {
+      await tx.donationClaim.delete({ where: { id: donation.claim.id } });
+    }
+    const claim = await tx.donationClaim.create({
+      data: { donationId: donation.id, ngoId: ngo.id },
+    });
+    const updated = await tx.donation.update({
+      where: { id: donation.id },
+      data: { status: 'UNDER_REVIEW' },
+    });
+    if (requestId) {
+      const request = await tx.ngoItemRequest.findUnique({ where: { id: requestId } });
+      if (!request || request.ngoId !== ngo.id) {
+        throw Object.assign(new Error('Request does not belong to the selected NGO.'), { status: 400 });
+      }
+      if (!['OPEN', 'ASSIGNED'].includes(request.status)) {
+        throw Object.assign(new Error('This request is no longer open.'), { status: 409 });
+      }
+      await tx.ngoItemRequest.update({
+        where: { id: request.id },
+        data: { status: 'ASSIGNED', assignedDonationId: donation.id },
+      });
+    }
+    await tx.auditLog.create({
+      data: {
+        userId: req.auth!.userId,
+        donationId: donation.id,
+        action: 'DONATION_ASSIGNED_TO_NGO',
+        resourceType: 'DONATION',
+        resourceId: donation.id,
+        changes: JSON.stringify({ ngoId: ngo.id, ngoName: ngo.ngoName, requestId: requestId ?? null }),
+      },
+    });
+    return { donation: updated, claim };
+  });
+
+  const itemLabel = result.donation.donationType.replaceAll('_', ' ').toLowerCase();
+  await prisma.notification.create({
+    data: {
+      userId: ngo.userId,
+      donationId: result.donation.id,
+      type: 'DONATION_CREATED',
+      channel: 'IN_APP',
+      title: 'Donation assigned to your NGO',
+      message: `Admin assigned ${itemLabel} (${result.donation.quantity} ${result.donation.unit.toLowerCase()}, ${result.donation.donationId}). Please accept it.`,
+    },
+  });
+
+  res.json({
+    donation: result.donation,
+    claim: result.claim,
+    ngo: { id: ngo.id, ngoName: ngo.ngoName },
+  });
+}));
+
+const donationTypeEnum = z.enum(['COOKED_FOOD', 'PACKED_FOOD', 'FRUITS', 'VEGETABLES', 'MILK_PRODUCTS', 'BAKERY', 'DRY_RATION', 'WATER_BOTTLES', 'RICE', 'WHEAT', 'DAL', 'SUGAR', 'SALT', 'OIL', 'FLOUR', 'CLOTHES', 'BLANKETS', 'BOOKS', 'MEDICINES', 'SCHOOL_SUPPLIES', 'TOYS', 'UTENSILS', 'OTHER']);
+
+app.post('/api/ngo/requests', authenticate, allowRoles('NGO'), asyncRoute(async (req, res) => {
+  const input = z.object({
+    donationType: donationTypeEnum,
+    quantity: z.number().positive().max(100000).optional(),
+    unit: z.enum(['KG', 'GRAM', 'LITER', 'NUMBER', 'BOX', 'PACKAGE', 'OTHER']).optional(),
+    notes: z.string().trim().max(2000).optional(),
+    urgency: z.enum(['LOW', 'NORMAL', 'HIGH']).default('NORMAL'),
+  }).parse(req.body);
+  const ngo = await prisma.nGO.findUnique({
+    where: { userId: req.auth!.userId },
+    select: { id: true, ngoName: true, isActive: true, verificationStatus: true },
+  });
+  if (!ngo || !ngo.isActive || ngo.verificationStatus !== 'APPROVED') {
+    res.status(403).json({ error: 'Only verified NGOs can request items.' });
+    return;
+  }
+  const request = await prisma.ngoItemRequest.create({
+    data: {
+      ngoId: ngo.id,
+      donationType: input.donationType,
+      quantity: input.quantity,
+      unit: input.unit,
+      notes: input.notes,
+      urgency: input.urgency,
+    },
+  });
+  const admins = await prisma.user.findMany({
+    where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] }, isActive: true },
+    select: { id: true },
+    take: 50,
+  });
+  const itemLabel = input.donationType.replaceAll('_', ' ').toLowerCase();
+  const qtyLabel = input.quantity && input.unit ? ` (${input.quantity} ${input.unit.toLowerCase()})` : '';
+  if (admins.length) {
+    await prisma.notification.createMany({
+      data: admins.map((admin) => ({
+        userId: admin.id,
+        type: 'NGO_ITEM_REQUEST' as const,
+        channel: 'IN_APP' as const,
+        title: 'NGO item request',
+        message: `${ngo.ngoName} requested ${itemLabel}${qtyLabel}. Assign a matching donation from inventory.`,
+      })),
+    });
+  }
+  res.status(201).json({ request });
+}));
+
+app.get('/api/ngo/requests', authenticate, allowRoles('NGO'), asyncRoute(async (req, res) => {
+  const ngo = await prisma.nGO.findUnique({ where: { userId: req.auth!.userId }, select: { id: true } });
+  if (!ngo) {
+    res.status(404).json({ error: 'NGO profile not found.' });
+    return;
+  }
+  const requests = await prisma.ngoItemRequest.findMany({
+    where: { ngoId: ngo.id },
+    include: {
+      assignedDonation: { select: { id: true, donationId: true, status: true, quantity: true, unit: true } },
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 50,
+  });
+  res.json({ requests });
+}));
+
+app.post('/api/ngo/requests/:id/cancel', authenticate, allowRoles('NGO'), asyncRoute(async (req, res) => {
+  const ngo = await prisma.nGO.findUnique({ where: { userId: req.auth!.userId }, select: { id: true } });
+  if (!ngo) {
+    res.status(404).json({ error: 'NGO profile not found.' });
+    return;
+  }
+  const existing = await prisma.ngoItemRequest.findUnique({ where: { id: req.params.id } });
+  if (!existing || existing.ngoId !== ngo.id) {
+    res.status(404).json({ error: 'Request not found.' });
+    return;
+  }
+  if (existing.status !== 'OPEN') {
+    res.status(409).json({ error: 'Only open requests can be cancelled.' });
+    return;
+  }
+  const request = await prisma.ngoItemRequest.update({
+    where: { id: existing.id },
+    data: { status: 'CANCELLED' },
+  });
+  res.json({ request });
+}));
+
+app.get('/api/admin/requests', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN'), asyncRoute(async (_req, res) => {
+  const requests = await prisma.ngoItemRequest.findMany({
+    where: { status: { in: ['OPEN', 'ASSIGNED'] } },
+    include: {
+      ngo: {
+        select: {
+          id: true,
+          ngoName: true,
+          contactPhone: true,
+          contactEmail: true,
+          city: { select: { name: true } },
+          state: { select: { name: true } },
+        },
+      },
+      assignedDonation: { select: { id: true, donationId: true, status: true, quantity: true, unit: true } },
+    },
+    orderBy: [{ urgency: 'desc' }, { createdAt: 'asc' }],
+    take: 100,
+  });
+  const matches = await Promise.all(requests.map(async (request) => {
+    const available = await prisma.donation.findMany({
+      where: {
+        status: 'CREATED',
+        donationType: request.donationType,
+      },
+      select: {
+        id: true,
+        donationId: true,
+        quantity: true,
+        unit: true,
+        cityId: true,
+        donorName: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'asc' },
+      take: 10,
+    });
+    return {
+      ...request,
+      matchingDonations: available,
+      matchingCount: available.length,
+    };
+  }));
+  res.json({ requests: matches });
 }));
 
 app.get('/api/volunteers', authenticate, allowRoles('NGO', 'ADMIN', 'SUPER_ADMIN'), asyncRoute(async (req, res) => {
@@ -478,44 +710,43 @@ async function createDonation(
     return created;
   });
 
-  const nearbyNgos = await prisma.nGO.findMany({
-    where: { isActive: true, verificationStatus: 'APPROVED', stateId: state.id },
-    select: { id: true, userId: true, ngoName: true, districtId: true, cityId: true, latitude: true, longitude: true },
-    take: 100,
+  // Inventory stays with admin until an NGO is assigned. Notify administrators only.
+  const admins = await prisma.user.findMany({
+    where: { role: { in: ['ADMIN', 'SUPER_ADMIN'] }, isActive: true },
+    select: { id: true },
+    take: 50,
   });
-  const matched = nearbyNgos.filter((ngo) => {
-    if (input.latitude === undefined || input.longitude === undefined || ngo.latitude === null || ngo.longitude === null) {
-      return ngo.cityId === city.id || ngo.districtId === district.id;
-    }
-    return distanceKm(input.latitude, input.longitude, ngo.latitude, ngo.longitude) <= 50;
-  });
-  if (matched.length) {
+  if (admins.length) {
+    const itemLabel = donation.donationType.replaceAll('_', ' ').toLowerCase();
     await prisma.notification.createMany({
-      data: matched.map((ngo) => ({
-        userId: ngo.userId,
+      data: admins.map((admin) => ({
+        userId: admin.id,
         donationId: donation.id,
         type: 'DONATION_CREATED',
         channel: 'IN_APP',
-        title: 'A nearby donation is available',
-        message: `${donation.donationType.replaceAll('_', ' ').toLowerCase()} is available for pickup in ${city.name}.`,
+        title: donation.donationType === 'COOKED_FOOD' ? 'Cooked food needs NGO assignment' : 'New donation in inventory',
+        message: `${itemLabel} (${donation.quantity} ${donation.unit.toLowerCase()}) arrived in ${city.name}. Assign an NGO from admin inventory.`,
       })),
     });
   }
-  return { donation, matchedNgos: matched.length };
+  return { donation, matchedNgos: 0, awaitingAdminAssignment: true };
 }
 
 app.get('/api/donations', authenticate, asyncRoute(async (req, res) => {
   const role = req.auth!.role;
-  const ngo = role === 'NGO' ? await prisma.nGO.findUnique({ where: { userId: req.auth!.userId } }) : null;
+  const donorUser = role === 'DONOR'
+    ? await prisma.user.findUnique({ where: { id: req.auth!.userId }, select: { id: true, email: true } })
+    : null;
   const where: Prisma.DonationWhereInput = role === 'DONOR'
-    ? { userId: req.auth!.userId }
+    ? {
+      OR: [
+        { userId: req.auth!.userId },
+        ...(donorUser?.email ? [{ donorEmail: donorUser.email }] : []),
+      ],
+    }
     : role === 'NGO'
-      ? {
-        OR: [
-          ...(ngo?.isActive && ngo.verificationStatus === 'APPROVED' ? [{ status: 'CREATED' as const, stateId: ngo.stateId }] : []),
-          { claim: { is: { ngo: { is: { userId: req.auth!.userId } } } } },
-        ],
-      }
+      // NGOs only see donations an admin assigned to them.
+      ? { claim: { is: { ngo: { is: { userId: req.auth!.userId } } } } }
       : role === 'VOLUNTEER'
         ? { pickupTracking: { is: { volunteer: { is: { userId: req.auth!.userId } } } } }
         : {};
@@ -529,19 +760,11 @@ app.get('/api/donations', authenticate, asyncRoute(async (req, res) => {
     orderBy: { createdAt: 'desc' },
     take: 100,
   });
-  const donations = role === 'NGO' ? records
-    .filter((donation) => {
-      if (donation.status !== 'CREATED') return true;
-      if (!ngo || !ngo.isActive || ngo.verificationStatus !== 'APPROVED') return false;
-      if (ngo.latitude !== null && ngo.longitude !== null && donation.latitude !== null && donation.longitude !== null) {
-        return distanceKm(ngo.latitude, ngo.longitude, donation.latitude, donation.longitude) <= 50;
-      }
-      return donation.cityId === ngo.cityId || donation.districtId === ngo.districtId;
-    })
-    .map((donation) => donation.status === 'CREATED'
+  const donations = role === 'NGO' ? records.map((donation) => (
+    donation.status === 'UNDER_REVIEW'
       ? { ...donation, donorName: 'Donor', donorPhone: '', donorEmail: '', address: 'Pickup details shared after acceptance', pinCode: '' }
-      : donation)
-    : records;
+      : donation
+  )) : records;
   res.json({ donations });
 }));
 
@@ -576,23 +799,42 @@ app.post('/api/donations/:id/accept', authenticate, allowRoles('NGO'), asyncRout
     res.status(403).json({ error: 'Only active, verified NGOs can accept donations.' });
     return;
   }
-  const candidate = await prisma.donation.findUnique({ where: { id: req.params.id } });
-  if (candidate?.status === 'CREATED' && candidate.expiryTime && candidate.expiryTime <= new Date()) {
-    await prisma.donation.updateMany({ where: { id: candidate.id, status: 'CREATED' }, data: { status: 'EXPIRED' } });
+  const candidate = await prisma.donation.findUnique({
+    where: { id: req.params.id },
+    include: { claim: true },
+  });
+  if (!candidate) {
+    res.status(404).json({ error: 'Donation not found.' });
+    return;
+  }
+  if (candidate.expiryTime && candidate.expiryTime <= new Date() && ['CREATED', 'UNDER_REVIEW'].includes(candidate.status)) {
+    await prisma.donation.updateMany({
+      where: { id: candidate.id, status: { in: ['CREATED', 'UNDER_REVIEW'] } },
+      data: { status: 'EXPIRED' },
+    });
     res.status(409).json({ error: 'Donation has expired.' });
     return;
   }
   const result = await prisma.$transaction(async (tx) => {
-    const donation = await tx.donation.findUnique({ where: { id: req.params.id } });
-    if (!donation || donation.status !== 'CREATED') throw Object.assign(new Error('Donation is not available.'), { status: 409 });
-    const nearby = donation.stateId === ngo.stateId && (
-      ngo.latitude !== null && ngo.longitude !== null && donation.latitude !== null && donation.longitude !== null
-        ? distanceKm(ngo.latitude, ngo.longitude, donation.latitude, donation.longitude) <= 50
-        : donation.cityId === ngo.cityId || donation.districtId === ngo.districtId
-    );
-    if (!nearby) throw Object.assign(new Error('Donation is outside your service area.'), { status: 404 });
-    const claim = await tx.donationClaim.create({ data: { donationId: donation.id, ngoId: ngo.id, acceptTime: new Date() } });
+    const donation = await tx.donation.findUnique({
+      where: { id: req.params.id },
+      include: { claim: true },
+    });
+    if (!donation || donation.status !== 'UNDER_REVIEW' || !donation.claim) {
+      throw Object.assign(new Error('This donation has not been assigned to your NGO by an admin yet.'), { status: 409 });
+    }
+    if (donation.claim.ngoId !== ngo.id) {
+      throw Object.assign(new Error('This donation is assigned to another NGO.'), { status: 403 });
+    }
+    const claim = await tx.donationClaim.update({
+      where: { id: donation.claim.id },
+      data: { acceptTime: new Date() },
+    });
     const updated = await tx.donation.update({ where: { id: donation.id }, data: { status: 'ACCEPTED' } });
+    await tx.ngoItemRequest.updateMany({
+      where: { assignedDonationId: donation.id, status: 'ASSIGNED' },
+      data: { status: 'FULFILLED' },
+    });
     return { donation: updated, claim };
   });
   if (result.donation.userId) {
@@ -664,10 +906,31 @@ app.patch('/api/donations/:id/status', authenticate, asyncRoute(async (req, res)
   const now = new Date();
   const trackingData = input.status === 'PICKED_UP' ? { pickupStart: now, pickupEnd: now }
     : input.status === 'DELIVERED' ? { deliveryStart: now, deliveryEnd: now } : {};
-  const result = await prisma.$transaction([
-    prisma.donation.update({ where: { id: donation.id }, data: { status: input.status } }),
-    ...(donation.pickupTracking ? [prisma.pickupTracking.update({ where: { donationId: donation.id }, data: trackingData })] : []),
-  ]);
+  const result = await prisma.$transaction(async (tx) => {
+    const updated = await tx.donation.update({ where: { id: donation.id }, data: { status: input.status } });
+    if (donation.pickupTracking) {
+      await tx.pickupTracking.update({ where: { donationId: donation.id }, data: trackingData });
+    }
+    if (input.status === 'COMPLETED' && donation.claim?.ngoId) {
+      const meals = estimateMeals(donation.donationType, donation.quantity, donation.unit);
+      const foodKg = estimateFoodKg(donation.donationType, donation.quantity, donation.unit);
+      await tx.impactMetrics.upsert({
+        where: { ngoId: donation.claim.ngoId },
+        create: {
+          ngoId: donation.claim.ngoId,
+          totalMealsServed: meals,
+          totalFoodCollected: foodKg,
+          totalBeneficiaries: meals > 0 ? Math.max(1, Math.round(meals / 3)) : 0,
+        },
+        update: {
+          totalMealsServed: { increment: meals },
+          totalFoodCollected: { increment: foodKg },
+          totalBeneficiaries: { increment: meals > 0 ? Math.max(1, Math.round(meals / 3)) : 0 },
+        },
+      });
+    }
+    return updated;
+  });
   if (donation.claim) {
     const message = `Donation ${donation.donationId} is now ${input.status.replaceAll('_', ' ').toLowerCase()}.`;
     const notifications = [donation.userId, donation.claim.ngo.userId].filter((userId): userId is string => Boolean(userId)).map((userId) => ({
@@ -680,7 +943,7 @@ app.patch('/api/donations/:id/status', authenticate, asyncRoute(async (req, res)
     }));
     await prisma.notification.createMany({ data: notifications });
   }
-  res.json({ donation: result[0] });
+  res.json({ donation: result });
 }));
 
 app.get('/api/notifications', authenticate, asyncRoute(async (req, res) => {
@@ -704,19 +967,83 @@ app.patch('/api/notifications/:id/read', authenticate, asyncRoute(async (req, re
   res.json({ success: true });
 }));
 
+function estimateMeals(donationType: string, quantity: number, unit: string) {
+  const foodTypes = new Set(['COOKED_FOOD', 'PACKED_FOOD', 'FRUITS', 'VEGETABLES', 'MILK_PRODUCTS', 'BAKERY', 'DRY_RATION', 'RICE', 'WHEAT', 'DAL', 'FLOUR']);
+  if (!foodTypes.has(donationType)) return 0;
+  if (unit === 'KG') return Math.max(1, Math.round(quantity * 5));
+  if (unit === 'GRAM') return Math.max(1, Math.round((quantity / 1000) * 5));
+  if (unit === 'NUMBER' || unit === 'PACKAGE' || unit === 'BOX') return Math.max(1, Math.round(quantity));
+  if (unit === 'LITER') return Math.max(1, Math.round(quantity * 2));
+  return Math.max(1, Math.round(quantity));
+}
+
+function estimateFoodKg(donationType: string, quantity: number, unit: string) {
+  const foodTypes = new Set(['COOKED_FOOD', 'PACKED_FOOD', 'FRUITS', 'VEGETABLES', 'MILK_PRODUCTS', 'BAKERY', 'DRY_RATION', 'RICE', 'WHEAT', 'DAL', 'FLOUR', 'SUGAR', 'SALT', 'OIL']);
+  if (!foodTypes.has(donationType)) return 0;
+  if (unit === 'KG') return quantity;
+  if (unit === 'GRAM') return quantity / 1000;
+  if (unit === 'LITER') return quantity; // approx
+  return 0;
+}
+
 app.get('/api/analytics', asyncRoute(async (_req, res) => {
-  const foodTypes = ['COOKED_FOOD', 'PACKED_FOOD', 'DRY_RATION', 'RICE', 'WHEAT', 'DAL'] as const;
-  const [totalDonations, completed, foodKg, foodGrams, impact, volunteers, ngos] = await Promise.all([
+  const foodTypes = ['COOKED_FOOD', 'PACKED_FOOD', 'DRY_RATION', 'RICE', 'WHEAT', 'DAL', 'FRUITS', 'VEGETABLES', 'MILK_PRODUCTS', 'BAKERY', 'FLOUR'] as const;
+  // Keep qty visible on home until the donation is finished/cancelled.
+  const activeStatuses = ['CREATED', 'UNDER_REVIEW', 'ACCEPTED', 'VOLUNTEER_ASSIGNED', 'PICKED_UP', 'DELIVERED'] as const;
+  const openStatuses = ['CREATED', 'UNDER_REVIEW'] as const;
+  const [totalDonations, completed, foodKg, foodGrams, impact, volunteers, ngos, activeGroups, availableListings, openListings, activeDonations, completedFood] = await Promise.all([
     prisma.donation.count(),
     prisma.donation.count({ where: { status: 'COMPLETED' } }),
-    prisma.donation.aggregate({ where: { status: 'COMPLETED', donationType: { in: [...foodTypes] }, unit: 'KG' }, _sum: { quantity: true } }),
-    prisma.donation.aggregate({ where: { status: 'COMPLETED', donationType: { in: [...foodTypes] }, unit: 'GRAM' }, _sum: { quantity: true } }),
+    prisma.donation.aggregate({ where: { status: { in: [...activeStatuses, 'COMPLETED'] }, donationType: { in: [...foodTypes] }, unit: 'KG' }, _sum: { quantity: true } }),
+    prisma.donation.aggregate({ where: { status: { in: [...activeStatuses, 'COMPLETED'] }, donationType: { in: [...foodTypes] }, unit: 'GRAM' }, _sum: { quantity: true } }),
     prisma.impactMetrics.aggregate({ _sum: { totalMealsServed: true } }),
     prisma.volunteer.count(),
     prisma.nGO.count({ where: { verificationStatus: 'APPROVED', isActive: true } }),
+    prisma.donation.groupBy({
+      by: ['donationType', 'unit'],
+      where: { status: { in: [...activeStatuses] } },
+      _sum: { quantity: true },
+      _count: { _all: true },
+    }),
+    prisma.donation.count({ where: { status: { in: [...activeStatuses] } } }),
+    prisma.donation.count({ where: { status: { in: [...openStatuses] } } }),
+    prisma.donation.findMany({
+      where: { status: { in: [...activeStatuses, 'COMPLETED'] }, donationType: { in: [...foodTypes] } },
+      select: { donationType: true, quantity: true, unit: true, status: true },
+    }),
+    prisma.donation.findMany({
+      where: { status: 'COMPLETED', donationType: { in: [...foodTypes] } },
+      select: { donationType: true, quantity: true, unit: true },
+    }),
   ]);
   const foodSavedKg = (foodKg._sum.quantity ?? 0) + (foodGrams._sum.quantity ?? 0) / 1000;
-  res.json({ totalDonations, completed, foodSavedKg, mealsServed: impact._sum.totalMealsServed ?? 0, volunteers, ngos });
+  const availableInventory = activeGroups
+    .map((row) => ({
+      donationType: row.donationType,
+      unit: row.unit,
+      quantity: row._sum.quantity ?? 0,
+      listings: row._count._all,
+    }))
+    .sort((a, b) => b.quantity - a.quantity);
+  const mealsFromCompleted = completedFood.reduce((sum, item) => sum + estimateMeals(item.donationType, item.quantity, item.unit), 0);
+  const mealsFromPipeline = activeDonations
+    .filter((item) => item.status !== 'COMPLETED')
+    .reduce((sum, item) => sum + estimateMeals(item.donationType, item.quantity, item.unit), 0);
+  // Prefer recorded NGO impact; else completed meals; else still-in-pipeline food so home counts move with donations.
+  const mealsDisplay = (impact._sum.totalMealsServed ?? 0) > 0
+    ? (impact._sum.totalMealsServed ?? 0)
+    : (mealsFromCompleted > 0 ? mealsFromCompleted : mealsFromPipeline);
+  res.json({
+    totalDonations,
+    completed,
+    foodSavedKg,
+    mealsServed: mealsDisplay,
+    volunteers,
+    ngos,
+    availableListings,
+    openListings,
+    availableInventory,
+  });
 }));
 
 app.use((error: unknown, _req: Request, res: Response, _next: NextFunction) => {

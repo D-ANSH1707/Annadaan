@@ -13,12 +13,27 @@ type InventoryItem = {
   id: string; donationId: string; donorName: string; donorEmail: string; donorPhone: string;
   address: string; pinCode: string; state: string; district: string; city: string;
   donationType: string; quantity: number; unit: string; description?: string | null; status: string;
-  ngoName?: string | null; volunteerName?: string | null; createdAt: string;
+  ngoId?: string | null; ngoName?: string | null; awaitingNgoAccept?: boolean;
+  volunteerName?: string | null; createdAt: string;
 };
-type InventorySummary = { total: number; created: number; inProgress: number; completed: number };
+type InventorySummary = {
+  total: number; created: number; awaitingAccept?: number; accepted?: number;
+  inProgress: number; completed: number;
+};
 type PendingNgo = {
   id: string; ngoName: string; registrationNo: string; contactEmail: string;
   city: { name: string }; state: { name: string };
+};
+type ApprovedNgo = { id: string; ngoName: string; contactPhone: string; city: { name: string }; state: { name: string } };
+type MatchingDonation = {
+  id: string; donationId: string; quantity: number; unit: string; donorName: string; createdAt: string;
+};
+type NgoRequestItem = {
+  id: string; donationType: string; quantity?: number | null; unit?: string | null; notes?: string | null;
+  urgency: string; status: string; createdAt: string; matchingCount: number;
+  matchingDonations: MatchingDonation[];
+  ngo: { id: string; ngoName: string; contactEmail: string; contactPhone: string; city: { name: string }; state: { name: string } };
+  assignedDonation?: { donationId: string; status: string } | null;
 };
 
 function isAdmin(role?: string) {
@@ -32,6 +47,11 @@ export default function AdminPage() {
   const [inventory, setInventory] = useState<InventoryItem[]>([]);
   const [summary, setSummary] = useState<InventorySummary | null>(null);
   const [pendingNgos, setPendingNgos] = useState<PendingNgo[]>([]);
+  const [approvedNgos, setApprovedNgos] = useState<ApprovedNgo[]>([]);
+  const [ngoRequests, setNgoRequests] = useState<NgoRequestItem[]>([]);
+  const [assignChoices, setAssignChoices] = useState<Record<string, string>>({});
+  const [requestAssignChoices, setRequestAssignChoices] = useState<Record<string, string>>({});
+  const [assigningId, setAssigningId] = useState<string | null>(null);
   const [inventoryQuery, setInventoryQuery] = useState('');
   const [email, setEmail] = useState('admin@annadaan.com');
   const [password, setPassword] = useState('');
@@ -41,13 +61,17 @@ export default function AdminPage() {
   const [dark, setDark] = useState(false);
 
   const loadAdminData = useCallback(async () => {
-    const [inventoryData, pendingData] = await Promise.all([
+    const [inventoryData, pendingData, approvedData, requestData] = await Promise.all([
       apiRequest<{ inventory: InventoryItem[]; summary: InventorySummary }>('/admin/inventory'),
       apiRequest<{ ngos: PendingNgo[] }>('/admin/ngos/pending'),
+      apiRequest<{ ngos: ApprovedNgo[] }>('/admin/ngos'),
+      apiRequest<{ requests: NgoRequestItem[] }>('/admin/requests'),
     ]);
     setInventory(inventoryData.inventory);
     setSummary(inventoryData.summary);
     setPendingNgos(pendingData.ngos);
+    setApprovedNgos(approvedData.ngos);
+    setNgoRequests(requestData.requests);
   }, []);
 
   useEffect(() => {
@@ -108,11 +132,46 @@ export default function AdminPage() {
     try {
       await apiRequest(`/admin/ngos/${id}/verification`, { method: 'PATCH', body: JSON.stringify({ status }) });
       setNotice(status === 'APPROVED' ? 'NGO verified.' : 'NGO declined.');
-      const data = await apiRequest<{ ngos: PendingNgo[] }>('/admin/ngos/pending');
-      setPendingNgos(data.ngos);
+      const [pendingData, approvedData] = await Promise.all([
+        apiRequest<{ ngos: PendingNgo[] }>('/admin/ngos/pending'),
+        apiRequest<{ ngos: ApprovedNgo[] }>('/admin/ngos'),
+      ]);
+      setPendingNgos(pendingData.ngos);
+      setApprovedNgos(approvedData.ngos);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : 'Could not update NGO status.');
     }
+  }
+
+  async function assignDonation(donationId: string, ngoIdOverride?: string, requestId?: string) {
+    const ngoId = ngoIdOverride ?? assignChoices[donationId];
+    if (!ngoId) {
+      setError('Choose an NGO before assigning.');
+      return;
+    }
+    setError('');
+    setAssigningId(donationId);
+    try {
+      const result = await apiRequest<{ ngo: { ngoName: string } }>(`/admin/donations/${donationId}/assign`, {
+        method: 'POST',
+        body: JSON.stringify({ ngoId, requestId }),
+      });
+      setNotice(`Assigned to ${result.ngo.ngoName}. That NGO was alerted to accept.`);
+      await loadAdminData();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : 'Could not assign donation.');
+    } finally {
+      setAssigningId(null);
+    }
+  }
+
+  async function assignFromRequest(request: NgoRequestItem) {
+    const donationId = requestAssignChoices[request.id] ?? request.matchingDonations[0]?.id;
+    if (!donationId) {
+      setError('No matching unassigned donation for this request yet.');
+      return;
+    }
+    await assignDonation(donationId, request.ngo.id, request.id);
   }
 
   function signOut() {
@@ -159,7 +218,6 @@ export default function AdminPage() {
                 {loading ? 'Signing in…' : 'Sign in as administrator'} <ArrowRight size={16} />
               </button>
             </form>
-            <p className="switch-auth">Demo: admin@annadaan.com / Admin</p>
           </div>
         </main>
       ) : (
@@ -168,7 +226,7 @@ export default function AdminPage() {
             <div>
               <div className="eyebrow"><span className="eyebrow-line" /> Administrator</div>
               <h2>Donation <span className="serif-accent">inventory.</span></h2>
-              <p>See who donated, what they shared, and where each item stands.</p>
+              <p>Assign each item to an NGO. That NGO gets an alert and must accept before pickup.</p>
             </div>
             <button className="btn btn-primary" onClick={() => void loadAdminData()}><PackageCheck size={16} /> Refresh inventory</button>
           </div>
@@ -176,7 +234,8 @@ export default function AdminPage() {
           <div className="dash-summary">
             <div className="dash-role"><span className="role-icon"><ShieldCheck size={18} /></span><span><small>Signed in as</small><strong>{user.firstName} {user.lastName}</strong></span></div>
             <div className="dash-stat"><strong>{summary?.total ?? inventory.length}</strong><span>total donations</span></div>
-            <div className="dash-stat"><strong>{summary?.inProgress ?? 0}</strong><span>in progress</span></div>
+            <div className="dash-stat"><strong>{(summary?.created ?? 0) + (summary?.awaitingAccept ?? 0)}</strong><span>needs action</span></div>
+            <div className="dash-stat"><strong>{summary?.inProgress ?? 0}</strong><span>with NGOs</span></div>
             <div className="dash-stat"><strong>{summary?.completed ?? 0}</strong><span>completed</span></div>
           </div>
 
@@ -192,6 +251,54 @@ export default function AdminPage() {
                 </span>
               </div>
             )) : <div className="review-empty">No NGO applications need review.</div>}
+          </div>
+
+          <div className="review-queue">
+            <div className="donation-list-head"><h3>NGO item requests</h3><span>{ngoRequests.filter((item) => item.status === 'OPEN').length} open</span></div>
+            {ngoRequests.length ? ngoRequests.map((request) => (
+              <div className="review-row" key={request.id}>
+                <span>
+                  <strong>{request.ngo.ngoName}</strong>
+                  <small>
+                    needs {request.donationType.replaceAll('_', ' ').toLowerCase()}
+                    {request.quantity ? ` · ${request.quantity} ${(request.unit ?? '').toLowerCase()}` : ''}
+                    {' · '}{request.urgency.toLowerCase()} urgency
+                    {request.notes ? ` · ${request.notes}` : ''}
+                  </small>
+                  <small>{request.ngo.city.name}, {request.ngo.state.name} · {request.ngo.contactEmail}</small>
+                </span>
+                <span className={`status-pill status-${request.status.toLowerCase()}`}>{request.status}</span>
+                <span className="review-actions">
+                  {request.status === 'OPEN' ? (
+                    request.matchingCount > 0 ? (
+                      <>
+                        <select
+                          aria-label="Matching donation"
+                          value={requestAssignChoices[request.id] ?? request.matchingDonations[0]?.id ?? ''}
+                          onChange={(e) => setRequestAssignChoices({ ...requestAssignChoices, [request.id]: e.target.value })}
+                        >
+                          {request.matchingDonations.map((donation) => (
+                            <option value={donation.id} key={donation.id}>
+                              {donation.donationId} · {donation.quantity} {donation.unit.toLowerCase()} · {donation.donorName}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          disabled={assigningId === (requestAssignChoices[request.id] ?? request.matchingDonations[0]?.id)}
+                          onClick={() => void assignFromRequest(request)}
+                        >
+                          Assign match
+                        </button>
+                      </>
+                    ) : (
+                      <small>No matching CREATED donation yet</small>
+                    )
+                  ) : (
+                    <small>{request.assignedDonation ? `Linked ${request.assignedDonation.donationId}` : 'Assigned'}</small>
+                  )}
+                </span>
+              </div>
+            )) : <div className="review-empty">No NGO item requests yet.</div>}
           </div>
 
           <div className="donation-list-head">
@@ -213,12 +320,15 @@ export default function AdminPage() {
                   <th>What / how much</th>
                   <th>Place</th>
                   <th>NGO / volunteer</th>
+                  <th>Assign NGO</th>
                   <th>Status</th>
                   <th>Date</th>
                 </tr>
               </thead>
               <tbody>
-                {filteredInventory.length ? filteredInventory.map((item) => (
+                {filteredInventory.length ? filteredInventory.map((item) => {
+                  const canAssign = item.status === 'CREATED' || item.status === 'UNDER_REVIEW';
+                  return (
                   <tr key={item.id}>
                     <td>
                       <strong>{item.donorName}</strong>
@@ -237,14 +347,46 @@ export default function AdminPage() {
                     </td>
                     <td>
                       <strong>{item.ngoName ?? 'Unassigned'}</strong>
-                      <small>{item.volunteerName ? `Volunteer: ${item.volunteerName}` : 'No volunteer yet'}</small>
+                      <small>
+                        {item.awaitingNgoAccept
+                          ? 'Waiting for NGO to accept'
+                          : item.volunteerName
+                            ? `Volunteer: ${item.volunteerName}`
+                            : 'No volunteer yet'}
+                      </small>
+                    </td>
+                    <td>
+                      {canAssign ? (
+                        <span className="assign-action">
+                          <select
+                            aria-label={`Assign NGO for ${item.donationId}`}
+                            value={assignChoices[item.id] ?? item.ngoId ?? ''}
+                            onChange={(event) => setAssignChoices({ ...assignChoices, [item.id]: event.target.value })}
+                          >
+                            <option value="">Choose NGO</option>
+                            {approvedNgos.map((ngo) => (
+                              <option value={ngo.id} key={ngo.id}>{ngo.ngoName} · {ngo.city.name}</option>
+                            ))}
+                          </select>
+                          <button
+                            className="row-action"
+                            disabled={assigningId === item.id}
+                            onClick={() => void assignDonation(item.id)}
+                          >
+                            {assigningId === item.id ? 'Assigning…' : item.ngoName ? 'Reassign' : 'Assign'}
+                          </button>
+                        </span>
+                      ) : (
+                        <small>{item.ngoName ?? '—'}</small>
+                      )}
                     </td>
                     <td><span className={`status-pill status-${item.status.toLowerCase()}`}>{item.status.replaceAll('_', ' ')}</span></td>
                     <td><small>{new Date(item.createdAt).toLocaleString('en-IN')}</small></td>
                   </tr>
-                )) : (
+                  );
+                }) : (
                   <tr>
-                    <td colSpan={6}>
+                    <td colSpan={7}>
                       <div className="dashboard-empty"><PackageCheck size={23} /><span>No donations in inventory yet.</span></div>
                     </td>
                   </tr>

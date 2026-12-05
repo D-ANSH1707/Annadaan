@@ -86,6 +86,14 @@ enum NotificationType {
   DONATION_EXPIRED
   NGO_REGISTERED
   DONATION_CANCELLED
+  NGO_ITEM_REQUEST
+}
+
+enum NgoRequestStatus {
+  OPEN
+  ASSIGNED
+  FULFILLED
+  CANCELLED
 }
 
 enum NotificationChannel {
@@ -226,6 +234,7 @@ model NGO {
   volunteers        Volunteer[]
   acceptedDonations DonationClaim[]
   impactMetrics     ImpactMetrics?
+  itemRequests      NgoItemRequest[]
   
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -372,6 +381,7 @@ model Donation {
   attachments       Attachment[]
   notifications     Notification[]
   auditLogs         AuditLog[]
+  fulfilledRequest  NgoItemRequest?
   
   createdAt         DateTime @default(now())
   updatedAt         DateTime @updatedAt
@@ -398,6 +408,29 @@ model DonationItem {
   createdAt     DateTime @default(now())
   
   @@index([donationId])
+}
+
+model NgoItemRequest {
+  id                  String          @id @default(cuid())
+  ngoId               String
+  ngo                 NGO             @relation(fields: [ngoId], references: [id], onDelete: Cascade)
+
+  donationType        DonationType
+  quantity            Float?
+  unit                Unit?
+  notes               String?
+  urgency             String          @default("NORMAL") // LOW | NORMAL | HIGH
+  status              NgoRequestStatus @default(OPEN)
+
+  assignedDonationId  String?         @unique
+  assignedDonation    Donation?       @relation(fields: [assignedDonationId], references: [id], onDelete: SetNull)
+
+  createdAt           DateTime        @default(now())
+  updatedAt           DateTime        @updatedAt
+
+  @@index([ngoId])
+  @@index([status])
+  @@index([donationType])
 }
 
 model DonationClaim {
