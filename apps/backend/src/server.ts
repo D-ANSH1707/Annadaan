@@ -564,49 +564,57 @@ app.post('/api/ngo/requests/:id/cancel', authenticate, allowRoles('NGO'), asyncR
 }));
 
 app.get('/api/admin/requests', authenticate, allowRoles('ADMIN', 'SUPER_ADMIN'), asyncRoute(async (_req, res) => {
-  const requests = await prisma.ngoItemRequest.findMany({
-    where: { status: { in: ['OPEN', 'ASSIGNED'] } },
-    include: {
-      ngo: {
+  try {
+    const requests = await prisma.ngoItemRequest.findMany({
+      where: { status: { in: ['OPEN', 'ASSIGNED'] } },
+      include: {
+        ngo: {
+          select: {
+            id: true,
+            ngoName: true,
+            contactPhone: true,
+            contactEmail: true,
+            city: { select: { name: true } },
+            state: { select: { name: true } },
+          },
+        },
+        assignedDonation: { select: { id: true, donationId: true, status: true, quantity: true, unit: true } },
+      },
+      orderBy: [{ urgency: 'desc' }, { createdAt: 'asc' }],
+      take: 100,
+    });
+    const matches = await Promise.all(requests.map(async (request) => {
+      const available = await prisma.donation.findMany({
+        where: {
+          status: 'CREATED',
+          donationType: request.donationType,
+        },
         select: {
           id: true,
-          ngoName: true,
-          contactPhone: true,
-          contactEmail: true,
-          city: { select: { name: true } },
-          state: { select: { name: true } },
+          donationId: true,
+          quantity: true,
+          unit: true,
+          cityId: true,
+          donorName: true,
+          createdAt: true,
         },
-      },
-      assignedDonation: { select: { id: true, donationId: true, status: true, quantity: true, unit: true } },
-    },
-    orderBy: [{ urgency: 'desc' }, { createdAt: 'asc' }],
-    take: 100,
-  });
-  const matches = await Promise.all(requests.map(async (request) => {
-    const available = await prisma.donation.findMany({
-      where: {
-        status: 'CREATED',
-        donationType: request.donationType,
-      },
-      select: {
-        id: true,
-        donationId: true,
-        quantity: true,
-        unit: true,
-        cityId: true,
-        donorName: true,
-        createdAt: true,
-      },
-      orderBy: { createdAt: 'asc' },
-      take: 10,
+        orderBy: { createdAt: 'asc' },
+        take: 10,
+      });
+      return {
+        ...request,
+        matchingDonations: available,
+        matchingCount: available.length,
+      };
+    }));
+    res.json({ requests: matches });
+  } catch (reason) {
+    console.error('Admin requests query failed:', reason);
+    res.status(503).json({
+      error: 'Item requests are unavailable. Run prisma db push on the production database, then redeploy.',
+      requests: [],
     });
-    return {
-      ...request,
-      matchingDonations: available,
-      matchingCount: available.length,
-    };
-  }));
-  res.json({ requests: matches });
+  }
 }));
 
 app.get('/api/volunteers', authenticate, allowRoles('NGO', 'ADMIN', 'SUPER_ADMIN'), asyncRoute(async (req, res) => {

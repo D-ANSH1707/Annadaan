@@ -61,17 +61,28 @@ export default function AdminPage() {
   const [dark, setDark] = useState(false);
 
   const loadAdminData = useCallback(async () => {
-    const [inventoryData, pendingData, approvedData, requestData] = await Promise.all([
+    const [inventoryResult, pendingResult, approvedResult, requestResult] = await Promise.allSettled([
       apiRequest<{ inventory: InventoryItem[]; summary: InventorySummary }>('/admin/inventory'),
       apiRequest<{ ngos: PendingNgo[] }>('/admin/ngos/pending'),
       apiRequest<{ ngos: ApprovedNgo[] }>('/admin/ngos'),
       apiRequest<{ requests: NgoRequestItem[] }>('/admin/requests'),
     ]);
-    setInventory(inventoryData.inventory);
-    setSummary(inventoryData.summary);
-    setPendingNgos(pendingData.ngos);
-    setApprovedNgos(approvedData.ngos);
-    setNgoRequests(requestData.requests);
+    if (inventoryResult.status === 'fulfilled') {
+      setInventory(inventoryResult.value.inventory);
+      setSummary(inventoryResult.value.summary);
+    } else {
+      throw inventoryResult.reason instanceof Error ? inventoryResult.reason : new Error('Could not load inventory.');
+    }
+    if (pendingResult.status === 'fulfilled') setPendingNgos(pendingResult.value.ngos);
+    if (approvedResult.status === 'fulfilled') setApprovedNgos(approvedResult.value.ngos);
+    if (requestResult.status === 'fulfilled') {
+      setNgoRequests(requestResult.value.requests);
+    } else {
+      setNgoRequests([]);
+      setError(requestResult.reason instanceof Error
+        ? `Item requests unavailable: ${requestResult.reason.message}`
+        : 'Item requests unavailable. Database may need a schema update.');
+    }
   }, []);
 
   useEffect(() => {
